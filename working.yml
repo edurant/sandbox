@@ -6,17 +6,17 @@ dependencies:
   - beautifulsoup4
   - black
   - ipython
-  - librosa
+  - isort
   - matplotlib
   - numpy
   - openpyxl
   - pandas
+  - pdfplumber
   - pip
   - pydocstyle
   - pylint
   - pyperclip
-  - python=3.13
+  - python=3.14
   - requests
-  - scikit-learn
   - scipy
   - tqdm
