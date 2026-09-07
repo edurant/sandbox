@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+# TODO: For safety, we should fail fast if the OUT xlsx already exists instead of overwriting it.
+
 import re
 
 import pandas as pd
@@ -175,25 +177,45 @@ def parse_side(words, side, page_no, sections):
     for i, anchor in enumerate(anchors):
         y = anchor["top"]
 
-        # Boundaries halfway toward adjacent course anchors,
-        # with generous expansion to capture multiline prerequisite text.
         prev_y = anchors[i - 1]["top"] if i else None
         next_y = anchors[i + 1]["top"] if i + 1 < len(anchors) else None
 
+        # ------------------------------------------------------------
+        # 1. Non-overlapping row boundaries.
+        #
+        # These are useful for fields such as Session, where text may
+        # appear on more than one line (e.g. "Summer" and "21"), but
+        # should still belong to exactly one course record.
+        # ------------------------------------------------------------
         if prev_y is None:
-            top_bound = y - 18
+            row_top = y - 12
         else:
-            top_bound = (prev_y + y) / 2
+            row_top = (prev_y + y) / 2
 
         if next_y is None:
-            bottom_bound = y + 18
+            row_bottom = y + 12
         else:
-            bottom_bound = (y + next_y) / 2
+            row_bottom = (y + next_y) / 2
 
-        # Expand because prerequisite cells often extend vertically
-        # beyond the principal course baseline.
-        top_bound -= 6
-        bottom_bound += 6
+        # ------------------------------------------------------------
+        # 2. Broad prerequisite region.
+        #
+        # Prerequisite text can span several lines above and below the
+        # principal course row, so allow it to extend past the normal
+        # midpoint boundaries.
+        # ------------------------------------------------------------
+        prereq_top = row_top - 6
+        prereq_bottom = row_bottom + 6
+
+        # ------------------------------------------------------------
+        # 3. Tight region for Credits, Grade, and HP.
+        #
+        # These fields are located very close to the course baseline.
+        # A tight window prevents values from nearby tightly spaced
+        # rows from being picked up multiple times.
+        # ------------------------------------------------------------
+        tight_top = y - 3.5
+        tight_bottom = y + 3.5
 
         record = {
             "Year": year_for_y(y, sections),
@@ -211,6 +233,22 @@ def parse_side(words, side, page_no, sections):
             if field == "course":
                 continue
 
+            if field == "prereq":
+                top_bound = prereq_top
+                bottom_bound = prereq_bottom
+
+            elif field == "session":
+                # Session can span multiple lines, but should not overlap
+                # adjacent course records.
+                top_bound = row_top
+                bottom_bound = row_bottom
+
+            else:
+                # Credits, Grade, and HP should lie very close to the
+                # principal course row.
+                top_bound = tight_top
+                bottom_bound = tight_bottom
+
             field_words = [
                 w
                 for w in words
@@ -219,19 +257,18 @@ def parse_side(words, side, page_no, sections):
 
             text = join_words(field_words)
 
-            # Clean table headings if they bleed into the first row.
-            for bad in ["Pre-Req", "Co-Req", "Crs", "Grade", "HP", "Session"]:
-                if text == bad:
-                    text = ""
-
             if field == "prereq":
                 record["Pre/Co-Req"] = text
+
             elif field == "crs":
                 record["Credits"] = text.replace("\n", " ")
+
             elif field == "grade":
                 record["Grade"] = text.replace("\n", " ")
+
             elif field == "hp":
                 record["HP"] = text.replace("\n", " ")
+
             elif field == "session":
                 record["Session"] = text.replace("\n", " ")
 
