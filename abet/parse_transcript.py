@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 
-# TODO: For safety, we should fail fast if the OUT xlsx already exists instead of overwriting it.
+"""Extract course records from a UPRM transcript evaluation PDF to Excel."""
 
+import argparse
 import re
+from pathlib import Path
 
 import pandas as pd
 import pdfplumber
 
-PDF = "Transcript 02.pdf"
-OUT = "Transcript 02.xlsx"
+DEFAULT_PDF = "Transcript 02.pdf"
+DEFAULT_OUT = "Transcript 02.xlsx"
 
 # Geometry derived from this transcript format.
 HALVES = {
@@ -53,8 +55,39 @@ IGNORE_COURSE_TEXT = {
 # MATE3171, ICOM5047, INEL4301, EDFU3007, etc.
 COURSE_RE = re.compile(r"^[A-Z]{3,5}\s*\d{4}$")
 
+YEAR_NUMBERS = {
+    "FIRST": 1,
+    "SECOND": 2,
+    "THIRD": 3,
+    "FOURTH": 4,
+    "FIFTH": 5,
+}
+
+
+def parse_args():
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Extract course records from a UPRM transcript PDF to Excel."
+    )
+    parser.add_argument(
+        "input",
+        nargs="?",
+        default=DEFAULT_PDF,
+        help=f"input PDF filename (default: {DEFAULT_PDF!r})",
+    )
+    return parser.parse_args()
+
+
+def infer_output_path(input_path):
+    """Infer an XLSX output path from an input path."""
+    input_path = Path(input_path)
+    if input_path.suffix.lower() == ".pdf":
+        return input_path.with_suffix(".xlsx")
+    return Path(f"{input_path}.xlsx")
+
 
 def column_for_x(side, x):
+    """Return the logical column containing x on the given page side."""
     for name, (xmin, xmax) in HALVES[side]["cols"].items():
         if xmin <= x < xmax:
             return name
@@ -62,7 +95,7 @@ def column_for_x(side, x):
 
 
 def join_words(words):
-    """Join words preserving rough line structure."""
+    """Join words while preserving rough line structure."""
     if not words:
         return ""
 
@@ -72,18 +105,18 @@ def join_words(words):
     current = []
     current_y = None
 
-    for w in words:
-        if current_y is None or abs(w["top"] - current_y) <= 2.5:
-            current.append(w)
+    for word in words:
+        if current_y is None or abs(word["top"] - current_y) <= 2.5:
+            current.append(word)
             if current_y is None:
-                current_y = w["top"]
+                current_y = word["top"]
         else:
-            lines.append(" ".join(x["text"] for x in current))
-            current = [w]
-            current_y = w["top"]
+            lines.append(" ".join(item["text"] for item in current))
+            current = [word]
+            current_y = word["top"]
 
     if current:
-        lines.append(" ".join(x["text"] for x in current))
+        lines.append(" ".join(item["text"] for item in current))
 
     return "\n".join(lines)
 
@@ -92,37 +125,33 @@ def detect_course_anchors(words, side):
     """
     Find course codes from words in the course column.
 
-    Handles either:
-        ICOM5047
-    or:
-        ICOM 5318
+    Handles either ICOM5047 or a split code such as ICOM 5318.
     """
     xmin, xmax = HALVES[side]["cols"]["course"]
 
-    course_words = [w for w in words if xmin <= w["x0"] < xmax]
-    course_words.sort(key=lambda w: (w["top"], w["x0"]))
+    course_words = [word for word in words if xmin <= word["x0"] < xmax]
+    course_words.sort(key=lambda word: (word["top"], word["x0"]))
 
     # Group words on approximately the same text line.
     line_groups = []
 
-    for w in course_words:
+    for word in course_words:
         matched = False
 
         for group in line_groups:
-            if abs(group[0]["top"] - w["top"]) <= 2.5:
-                group.append(w)
+            if abs(group[0]["top"] - word["top"]) <= 2.5:
+                group.append(word)
                 matched = True
                 break
 
         if not matched:
-            line_groups.append([w])
+            line_groups.append([word])
 
     anchors = []
 
     for group in line_groups:
-        group.sort(key=lambda w: w["x0"])
-        text = " ".join(w["text"] for w in group).strip()
-
+        group.sort(key=lambda word: word["x0"])
+        text = " ".join(word["text"] for word in group).strip()
         compact = re.sub(r"\s+", "", text)
 
         if text in IGNORE_COURSE_TEXT:
@@ -132,46 +161,42 @@ def detect_course_anchors(words, side):
             anchors.append(
                 {
                     "course": compact,
-                    "top": sum(w["top"] for w in group) / len(group),
+                    "top": sum(word["top"] for word in group) / len(group),
                     "words": group,
                 }
             )
 
-    return sorted(anchors, key=lambda a: a["top"])
+    return sorted(anchors, key=lambda anchor: anchor["top"])
 
 
 def year_sections(words):
-    """
-    Find labels FIRST YEAR, SECOND YEAR, etc.
-
-    Returns [(top, label), ...]
-    """
+    """Find year labels and return ``[(top, year_number), ...]``."""
     labels = []
 
-    year_names = ["FIRST", "SECOND", "THIRD", "FOURTH", "FIFTH"]
-
-    for w in words:
-        if w["text"] in year_names:
-            labels.append((w["top"], w["text"].title() + " Year"))
+    for word in words:
+        text = word["text"].upper()
+        if text in YEAR_NUMBERS:
+            labels.append((word["top"], YEAR_NUMBERS[text]))
 
     return sorted(labels)
 
 
-def year_for_y(y, sections):
-    current = ""
+def year_for_y(y, sections, initial_year=None):
+    """Return the numeric curriculum year applying at vertical coordinate y."""
+    current = initial_year
 
-    for top, label in sections:
+    for top, year_number in sections:
         if y >= top:
-            current = label
+            current = year_number
         else:
             break
 
     return current
 
 
-def parse_side(words, side, page_no, sections):
+def parse_side(words, side, page_no, sections, initial_year=None):
+    """Parse course records from one side of one PDF page."""
     anchors = detect_course_anchors(words, side)
-
     records = []
 
     for i, anchor in enumerate(anchors):
@@ -180,13 +205,9 @@ def parse_side(words, side, page_no, sections):
         prev_y = anchors[i - 1]["top"] if i else None
         next_y = anchors[i + 1]["top"] if i + 1 < len(anchors) else None
 
-        # ------------------------------------------------------------
-        # 1. Non-overlapping row boundaries.
-        #
-        # These are useful for fields such as Session, where text may
-        # appear on more than one line (e.g. "Summer" and "21"), but
-        # should still belong to exactly one course record.
-        # ------------------------------------------------------------
+        # 1. Non-overlapping row boundaries. These are useful for fields such
+        # as Session, where text may appear on more than one line (e.g.
+        # "Summer" and "21"), but should still belong to exactly one record.
         if prev_y is None:
             row_top = y - 12
         else:
@@ -197,28 +218,18 @@ def parse_side(words, side, page_no, sections):
         else:
             row_bottom = (y + next_y) / 2
 
-        # ------------------------------------------------------------
-        # 2. Broad prerequisite region.
-        #
-        # Prerequisite text can span several lines above and below the
-        # principal course row, so allow it to extend past the normal
-        # midpoint boundaries.
-        # ------------------------------------------------------------
+        # 2. Broad prerequisite region. Prerequisite text can span several
+        # lines above and below the principal course row.
         prereq_top = row_top - 6
         prereq_bottom = row_bottom + 6
 
-        # ------------------------------------------------------------
-        # 3. Tight region for Credits, Grade, and HP.
-        #
-        # These fields are located very close to the course baseline.
-        # A tight window prevents values from nearby tightly spaced
-        # rows from being picked up multiple times.
-        # ------------------------------------------------------------
+        # 3. Tight region for Credits, Grade, and HP. These fields are close
+        # to the course baseline, so a tight window avoids adjacent rows.
         tight_top = y - 3.5
         tight_bottom = y + 3.5
 
         record = {
-            "Year": year_for_y(y, sections),
+            "Year": year_for_y(y, sections, initial_year),
             "Course": anchor["course"],
             "Pre/Co-Req": "",
             "Credits": "",
@@ -236,13 +247,11 @@ def parse_side(words, side, page_no, sections):
             if field == "prereq":
                 top_bound = prereq_top
                 bottom_bound = prereq_bottom
-
             elif field == "session":
                 # Session can span multiple lines, but should not overlap
                 # adjacent course records.
                 top_bound = row_top
                 bottom_bound = row_bottom
-
             else:
                 # Credits, Grade, and HP should lie very close to the
                 # principal course row.
@@ -250,25 +259,21 @@ def parse_side(words, side, page_no, sections):
                 bottom_bound = tight_bottom
 
             field_words = [
-                w
-                for w in words
-                if xmin <= w["x0"] < xmax and top_bound <= w["top"] < bottom_bound
+                word
+                for word in words
+                if xmin <= word["x0"] < xmax and top_bound <= word["top"] < bottom_bound
             ]
 
             text = join_words(field_words)
 
             if field == "prereq":
                 record["Pre/Co-Req"] = text
-
             elif field == "crs":
                 record["Credits"] = text.replace("\n", " ")
-
             elif field == "grade":
                 record["Grade"] = text.replace("\n", " ")
-
             elif field == "hp":
                 record["HP"] = text.replace("\n", " ")
-
             elif field == "session":
                 record["Session"] = text.replace("\n", " ")
 
@@ -277,36 +282,105 @@ def parse_side(words, side, page_no, sections):
     return records
 
 
-all_records = []
+def numeric_if_possible(value):
+    """Convert a numeric-looking string to int or float; otherwise return it."""
+    if not isinstance(value, str):
+        return value
 
-with pdfplumber.open(PDF) as pdf:
-    for page_no, page in enumerate(pdf.pages, 1):
+    text = value.strip()
+    if not text:
+        return value
 
-        words = page.extract_words(
-            x_tolerance=1,
-            y_tolerance=2,
-            keep_blank_chars=False,
+    try:
+        number = float(text)
+    except ValueError:
+        return value
+
+    if number.is_integer():
+        return int(number)
+    return number
+
+
+def extract_records(input_path):
+    """Extract all course records from a transcript PDF."""
+    all_records = []
+    current_year = None
+
+    with pdfplumber.open(input_path) as pdf:
+        for page_no, page in enumerate(pdf.pages, 1):
+            words = page.extract_words(
+                x_tolerance=1,
+                y_tolerance=2,
+                keep_blank_chars=False,
+            )
+
+            sections = year_sections(words)
+
+            for side in ("L", "R"):
+                records = parse_side(
+                    words=words,
+                    side=side,
+                    page_no=page_no,
+                    sections=sections,
+                    initial_year=current_year,
+                )
+                all_records.extend(records)
+
+            if sections:
+                current_year = sections[-1][1]
+
+    return all_records
+
+
+def build_dataframe(records):
+    """Build and normalize the output DataFrame."""
+    dataframe = pd.DataFrame(records)
+
+    # Remove obvious false detections if any slipped through.
+    dataframe = dataframe[
+        dataframe["Course"].str.match(r"^[A-Z]{3,5}\d{4}$", na=False)
+    ].copy()
+
+    dataframe["Credits"] = dataframe["Credits"].map(numeric_if_possible)
+    dataframe["HP"] = dataframe["HP"].map(numeric_if_possible)
+
+    # Preserve source order so a user can easily restore it after sorting.
+    dataframe.insert(0, "Original Row", range(1, len(dataframe) + 1))
+
+    return dataframe
+
+
+def write_excel(dataframe, output_path):
+    """Write the DataFrame to XLSX and freeze the header row."""
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        dataframe.to_excel(writer, index=False)
+        worksheet = writer.sheets["Sheet1"]
+        worksheet.freeze_panes = "A2"
+
+
+def main():
+    """Run the transcript-to-Excel converter."""
+    args = parse_args()
+    input_path = Path(args.input)
+    output_path = infer_output_path(input_path)
+
+    # Preserve the historical default output name explicitly.
+    if args.input == DEFAULT_PDF:
+        output_path = Path(DEFAULT_OUT)
+
+    if output_path.exists():
+        raise FileExistsError(
+            f"Refusing to overwrite existing output file: {output_path}"
         )
 
-        sections = year_sections(words)
+    records = extract_records(input_path)
+    dataframe = build_dataframe(records)
+    write_excel(dataframe, output_path)
 
-        for side in ("L", "R"):
-            records = parse_side(
-                words=words,
-                side=side,
-                page_no=page_no,
-                sections=sections,
-            )
-            all_records.extend(records)
+    print(dataframe.to_string(index=False))
+    print()
+    print(f"Wrote {len(dataframe)} records to {output_path}")
 
 
-df = pd.DataFrame(all_records)
-
-# Remove obvious false detections if any slipped through.
-df = df[df["Course"].str.match(r"^[A-Z]{3,5}\d{4}$", na=False)].copy()
-
-df.to_excel(OUT, index=False)
-
-print(df.to_string(index=False))
-print()
-print(f"Wrote {len(df)} records to {OUT}")
+if __name__ == "__main__":
+    main()
