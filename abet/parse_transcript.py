@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 
-"""Extract course records from a UPRM transcript evaluation PDF to Excel."""
+"""Extract course records from a transcript evaluation PDF to Excel."""
 
 import argparse
+import json
 import re
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -11,6 +13,7 @@ import pdfplumber
 
 DEFAULT_PDF = "Transcript 02.pdf"
 DEFAULT_OUT = "Transcript 02.xlsx"
+DEFAULT_CATALOG = Path(__file__).with_name("course_catalog_uprm.json")
 
 # Geometry derived from this transcript format.
 HALVES = {
@@ -75,7 +78,95 @@ def parse_args():
         default=DEFAULT_PDF,
         help=f"input PDF filename (default: {DEFAULT_PDF!r})",
     )
+    parser.add_argument(
+        "--catalog",
+        type=Path,
+        default=DEFAULT_CATALOG,
+        help=("course catalog JSON file " f"(default: {str(DEFAULT_CATALOG)!r})"),
+    )
     return parser.parse_args()
+
+
+def normalize_course_code(course):
+    """Return a normalized uppercase course code with whitespace removed."""
+    return re.sub(r"\s+", "", str(course)).upper()
+
+
+def load_course_catalog(path):
+    """Load course-prefix metadata and course titles from a JSON file."""
+    with Path(path).open(encoding="utf-8") as file:
+        catalog = json.load(file)
+
+    if "prefixes" not in catalog or "titles" not in catalog:
+        raise ValueError(
+            "Course catalog JSON must contain 'prefixes' and 'titles' objects."
+        )
+
+    catalog["prefixes"] = {
+        key.upper(): value for key, value in catalog["prefixes"].items()
+    }
+    catalog["titles"] = {
+        normalize_course_code(key): value for key, value in catalog["titles"].items()
+    }
+    return catalog
+
+
+def course_prefix(course):
+    """Return the alphabetic prefix from a normalized course code."""
+    match = re.match(r"^([A-Z]+)", normalize_course_code(course))
+    return match.group(1) if match else ""
+
+
+def classify_abet_category(course, prefix_rules):
+    """Return E, M, or O for a course, warning when no prefix rule exists."""
+    course = normalize_course_code(course)
+    prefix = course_prefix(course)
+    rule = prefix_rules.get(prefix)
+    if rule is not None:
+        return rule["abet_category"]
+
+    print(
+        f"WARNING: Unknown course prefix for {course}; assigning ABET category O (other).",
+        file=sys.stderr,
+    )
+    return "O"
+
+
+def wildcard_course_title(course, title_rules):
+    """Return a title matching an X-wildcard course rule, if one exists."""
+    course = normalize_course_code(course)
+    for pattern, title in title_rules.items():
+        if "X" not in pattern:
+            continue
+        regex = "^" + re.escape(pattern).replace("X", r"\d") + "$"
+        if re.match(regex, course):
+            return title
+    return None
+
+
+def course_title(course, prefix_rules, title_rules):
+    """Return a course title or a descriptive unknown-course placeholder."""
+    course = normalize_course_code(course)
+    title = title_rules.get(course)
+    if title is not None:
+        return title
+
+    title = wildcard_course_title(course, title_rules)
+    if title is not None:
+        return title
+
+    prefix = course_prefix(course)
+    rule = prefix_rules.get(prefix)
+    if rule is not None:
+        description = f"Unknown {rule['description']} course"
+    else:
+        description = "Unknown course"
+
+    print(
+        f"WARNING: Unknown course {course}; using title {description!r}.",
+        file=sys.stderr,
+    )
+    return description
 
 
 def infer_output_path(input_path):
@@ -332,7 +423,7 @@ def extract_records(input_path):
     return all_records
 
 
-def build_dataframe(records):
+def build_dataframe(records, catalog):
     """Build and normalize the output DataFrame."""
     dataframe = pd.DataFrame(records)
 
@@ -343,6 +434,23 @@ def build_dataframe(records):
 
     dataframe["Credits"] = dataframe["Credits"].map(numeric_if_possible)
     dataframe["HP"] = dataframe["HP"].map(numeric_if_possible)
+
+    prefix_rules = catalog["prefixes"]
+    title_rules = catalog["titles"]
+    dataframe.insert(
+        dataframe.columns.get_loc("Course") + 1,
+        "Course Title",
+        dataframe["Course"].map(
+            lambda course: course_title(course, prefix_rules, title_rules)
+        ),
+    )
+    dataframe.insert(
+        dataframe.columns.get_loc("Course Title") + 1,
+        "ABET Category",
+        dataframe["Course"].map(
+            lambda course: classify_abet_category(course, prefix_rules)
+        ),
+    )
 
     # Preserve source order so a user can easily restore it after sorting.
     dataframe.insert(0, "Original Row", range(1, len(dataframe) + 1))
@@ -373,12 +481,11 @@ def main():
             f"Refusing to overwrite existing output file: {output_path}"
         )
 
+    catalog = load_course_catalog(args.catalog)
     records = extract_records(input_path)
-    dataframe = build_dataframe(records)
+    dataframe = build_dataframe(records, catalog)
     write_excel(dataframe, output_path)
 
-    print(dataframe.to_string(index=False))
-    print()
     print(f"Wrote {len(dataframe)} records to {output_path}")
 
 
