@@ -9,9 +9,45 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from statistics import median
+from typing import Any, TypedDict, TypeVar, cast
 
 import pandas as pd
 import pdfplumber
+
+
+class Word(TypedDict):
+    """Data associated with a word's position on a page."""
+
+    text: str
+    x0: float
+    x1: float
+    top: float
+    doctop: float
+    bottom: float
+    upright: bool
+    height: float
+    width: float
+    direction: str
+
+
+class PrefixMetadata(TypedDict):
+    """Data associated with a course prefix."""
+
+    description: str
+    abet_category: str
+
+
+type PrefixRules = dict[str, PrefixMetadata]
+type TitleRules = dict[str, str]
+type ColumnGeometry = dict[str, dict[str, Any]]
+
+
+class CourseCatalog(TypedDict):
+    """Data associated with prefix and course number lookup."""
+
+    prefixes: PrefixRules
+    titles: TitleRules
+
 
 DEFAULT_PDF = "Transcript 02.pdf"
 DEFAULT_OUT = "Transcript 02.xlsx"
@@ -70,7 +106,7 @@ YEAR_NUMBERS = {
 }
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
         description="Extract course records from a UPRM transcript PDF to Excel."
@@ -90,15 +126,15 @@ def parse_args():
     return parser.parse_args()
 
 
-def normalize_course_code(course):
+def normalize_course_code(course: str) -> str:
     """Return a normalized uppercase course code with whitespace removed."""
     return re.sub(r"\s+", "", str(course)).upper()
 
 
-def load_course_catalog(path):
+def load_course_catalog(path: str | Path) -> CourseCatalog:
     """Load course-prefix metadata and course titles from a JSON file."""
     with Path(path).open(encoding="utf-8") as file:
-        catalog = json.load(file)
+        catalog: CourseCatalog = json.load(file)
 
     if "prefixes" not in catalog or "titles" not in catalog:
         raise ValueError(
@@ -114,13 +150,13 @@ def load_course_catalog(path):
     return catalog
 
 
-def course_prefix(course):
+def course_prefix(course: str) -> str:
     """Return the alphabetic prefix from a normalized course code."""
     match = re.match(r"^([A-Z]+)", normalize_course_code(course))
     return match.group(1) if match else ""
 
 
-def classify_abet_category(course, prefix_rules):
+def classify_abet_category(course: str, prefix_rules: PrefixRules) -> str:
     """Return E, M, or O for a course, warning when no prefix rule exists."""
     course = normalize_course_code(course)
     prefix = course_prefix(course)
@@ -135,7 +171,7 @@ def classify_abet_category(course, prefix_rules):
     return "O"
 
 
-def wildcard_course_title(course, title_rules):
+def wildcard_course_title(course: str, title_rules: TitleRules) -> str | None:
     """Return a title matching an X-wildcard course rule, if one exists."""
     course = normalize_course_code(course)
     for pattern, title in title_rules.items():
@@ -147,7 +183,9 @@ def wildcard_course_title(course, title_rules):
     return None
 
 
-def course_title(course, prefix_rules, title_rules):
+def course_title(
+    course: str, prefix_rules: PrefixRules, title_rules: TitleRules
+) -> str:
     """Return a course title or a descriptive unknown-course placeholder."""
     course = normalize_course_code(course)
     title = title_rules.get(course)
@@ -172,7 +210,7 @@ def course_title(course, prefix_rules, title_rules):
     return description
 
 
-def infer_output_path(input_path):
+def infer_output_path(input_path: str | Path) -> Path:
     """Infer an XLSX output path from an input path."""
     input_path = Path(input_path)
     if input_path.suffix.lower() == ".pdf":
@@ -180,7 +218,7 @@ def infer_output_path(input_path):
     return Path(f"{input_path}.xlsx")
 
 
-def join_words(words):
+def join_words(words: list[Word]) -> str:
     """Join words while preserving rough line structure."""
     if not words:
         return ""
@@ -207,12 +245,12 @@ def join_words(words):
     return "\n".join(lines)
 
 
-def word_center_x(word):
+def word_center_x(word: Word) -> float:
     """Return the horizontal center of a pdfplumber word."""
     return (word["x0"] + word["x1"]) / 2
 
 
-def header_field(text):
+def header_field(text: str) -> str | None:
     """Return the logical table field represented by a header word."""
     normalized = text.strip().upper()
     mapping = {
@@ -227,7 +265,9 @@ def header_field(text):
     return mapping.get(normalized)
 
 
-def column_ranges_from_centers(centers):
+def column_ranges_from_centers(
+    centers: dict[str, float],
+) -> dict[str, tuple[float, float]]:
     """Convert ordered column centers to non-overlapping x ranges."""
     fields = ["course", "prereq", "crs", "grade", "hp", "session"]
     values = [centers[field] for field in fields]
@@ -247,7 +287,9 @@ def column_ranges_from_centers(centers):
     }
 
 
-def detect_column_geometry(page_word_sets):
+def detect_column_geometry(
+    page_word_sets: list[tuple[int | float, list[Word]]],
+) -> ColumnGeometry:
     """Infer transcript column geometry from repeated table header words.
 
     ``page_word_sets`` contains ``(page_width, words)`` pairs. Header positions
@@ -257,7 +299,9 @@ def detect_column_geometry(page_word_sets):
     a single document.
     """
     fields = ["course", "prereq", "crs", "grade", "hp", "session"]
-    samples = {side: {field: [] for field in fields} for side in ("L", "R")}
+    samples: ColumnGeometry = {
+        side: {field: [] for field in fields} for side in ("L", "R")
+    }
 
     for page_width, words in page_word_sets:
         midpoint = page_width / 2
@@ -283,7 +327,9 @@ def detect_column_geometry(page_word_sets):
             geometry[side] = DEFAULT_HALVES[side]
             continue
 
-        centers = {field: median(samples[side][field]) for field in fields}
+        centers: dict[str, float] = {
+            field: median(samples[side][field]) for field in fields
+        }
 
         try:
             cols = column_ranges_from_centers(centers)
@@ -305,7 +351,7 @@ def detect_column_geometry(page_word_sets):
     return geometry
 
 
-def print_column_geometry(geometry):
+def print_column_geometry(geometry: ColumnGeometry) -> None:
     """Print detected x ranges for transparency and troubleshooting."""
     for side in ("L", "R"):
         ranges = ", ".join(
@@ -315,7 +361,9 @@ def print_column_geometry(geometry):
         print(f"Detected {side} column geometry: {ranges}")
 
 
-def detect_course_anchors(words, side, geometry):
+def detect_course_anchors(
+    words: list[Word], side: str, geometry: ColumnGeometry
+) -> list[dict[str, Any]]:
     """
     Find course codes from words in the course column.
 
@@ -331,7 +379,7 @@ def detect_course_anchors(words, side, geometry):
     course_words.sort(key=lambda word: (word["top"], word["x0"]))
 
     # Group words on approximately the same text line.
-    line_groups = []
+    line_groups: list[Any] = []
 
     for word in course_words:
         matched = False
@@ -367,9 +415,9 @@ def detect_course_anchors(words, side, geometry):
     return sorted(anchors, key=lambda anchor: anchor["top"])
 
 
-def year_sections(words):
+def year_sections(words: list[Word]) -> list[tuple[float, int]]:
     """Find year labels and return ``[(top, year_number), ...]``."""
-    labels = []
+    labels: list[tuple[float, int]] = []
 
     for word in words:
         text = word["text"].upper()
@@ -379,7 +427,9 @@ def year_sections(words):
     return sorted(labels)
 
 
-def year_for_y(y, sections, initial_year=None):
+def year_for_y(
+    y: int, sections: list[tuple[float, int]], initial_year: int | None = None
+) -> int | None:
     """Return the numeric curriculum year applying at vertical coordinate y."""
     current = initial_year
 
@@ -392,7 +442,14 @@ def year_for_y(y, sections, initial_year=None):
     return current
 
 
-def parse_side(words, side, page_no, sections, geometry, initial_year=None):
+def parse_side(
+    words: list[Word],
+    side: str,
+    page_no: int,
+    sections: list[tuple[float, int]],
+    geometry: ColumnGeometry,
+    initial_year: int | None = None,
+) -> list[dict[str, int | str]]:
     """Parse course records from one side of one PDF page."""
     anchors = detect_course_anchors(words, side, geometry)
     records = []
@@ -425,7 +482,6 @@ def parse_side(words, side, page_no, sections, geometry, initial_year=None):
         # to the course baseline, so a tight window avoids adjacent rows.
         tight_top = y - 3.5
         tight_bottom = y + 3.5
-
         record = {
             "Year": year_for_y(y, sections, initial_year),
             "Course": anchor["course"],
@@ -481,7 +537,7 @@ def parse_side(words, side, page_no, sections, geometry, initial_year=None):
     return records
 
 
-def approximate_session_start(session):
+def approximate_session_start(session: Any) -> datetime:
     """Return an approximate term start date derived from a Session string.
 
     UPRM identifies regular terms by the academic year in which the academic
@@ -517,7 +573,10 @@ def approximate_session_start(session):
     return fallback
 
 
-def numeric_if_possible(value):
+T = TypeVar("T")
+
+
+def numeric_if_possible(value: T) -> T | float | int:
     """Convert a numeric-looking string to int or float; otherwise return it."""
     if not isinstance(value, str):
         return value
@@ -536,7 +595,14 @@ def numeric_if_possible(value):
     return number
 
 
-def extract_records(input_path):
+def credits_value(value: str) -> str | float | int:
+    """Normalize a Credits value, treating ``-`` as zero credits."""
+    if value.strip() == "-":
+        return 0
+    return numeric_if_possible(value)
+
+
+def extract_records(input_path: str | Path) -> list[dict[str, int | str]]:
     """Extract all course records from a transcript PDF."""
     all_records = []
     current_year = None
@@ -544,10 +610,11 @@ def extract_records(input_path):
     with pdfplumber.open(input_path) as pdf:
         page_data = []
         for page_no, page in enumerate(pdf.pages, 1):
-            words = page.extract_words(
-                x_tolerance=1,
-                y_tolerance=2,
-                keep_blank_chars=False,
+            words = cast(
+                list[Word],
+                page.extract_words(
+                    x_tolerance=1, y_tolerance=2, keep_blank_chars=False
+                ),
             )
             page_data.append((page_no, page.width, words))
 
@@ -576,7 +643,14 @@ def extract_records(input_path):
     return all_records
 
 
-def build_dataframe(records, catalog):
+def column_position(dataframe: pd.DataFrame, column: str) -> int:
+    """Return the position of a uniquely named DataFrame column."""
+    return cast(int, dataframe.columns.get_loc(column))
+
+
+def build_dataframe(
+    records: list[dict[str, int | str]], catalog: CourseCatalog
+) -> pd.DataFrame:
     """Build and normalize the output DataFrame."""
     dataframe = pd.DataFrame(records)
 
@@ -585,11 +659,11 @@ def build_dataframe(records, catalog):
         dataframe["Course"].str.match(r"^[A-Z]{3,5}\d{4}$", na=False)
     ].copy()
 
-    dataframe["Credits"] = dataframe["Credits"].map(numeric_if_possible)
+    dataframe["Credits"] = dataframe["Credits"].map(credits_value)
     dataframe["HP"] = dataframe["HP"].map(numeric_if_possible)
 
     dataframe.insert(
-        dataframe.columns.get_loc("Session") + 1,
+        column_position(dataframe, "Session") + 1,
         "Approx. Term Start",
         dataframe["Session"].map(approximate_session_start),
     )
@@ -597,14 +671,14 @@ def build_dataframe(records, catalog):
     prefix_rules = catalog["prefixes"]
     title_rules = catalog["titles"]
     dataframe.insert(
-        dataframe.columns.get_loc("Course") + 1,
+        column_position(dataframe, "Course") + 1,
         "Course Title",
         dataframe["Course"].map(
             lambda course: course_title(course, prefix_rules, title_rules)
         ),
     )
     dataframe.insert(
-        dataframe.columns.get_loc("Course Title") + 1,
+        column_position(dataframe, "Course Title") + 1,
         "ABET Category",
         dataframe["Course"].map(
             lambda course: classify_abet_category(course, prefix_rules)
@@ -617,19 +691,19 @@ def build_dataframe(records, catalog):
     return dataframe
 
 
-def write_excel(dataframe, output_path):
+def write_excel(dataframe: pd.DataFrame, output_path: str | Path) -> None:
     """Write the DataFrame to XLSX and freeze the header row."""
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
         dataframe.to_excel(writer, index=False)
         worksheet = writer.sheets["Sheet1"]
         worksheet.freeze_panes = "A2"
 
-        term_start_col = dataframe.columns.get_loc("Approx. Term Start") + 1
+        term_start_col = column_position(dataframe, "Approx. Term Start") + 1
         for row in range(2, len(dataframe) + 2):
             worksheet.cell(row=row, column=term_start_col).number_format = "m/d/yyyy"
 
 
-def main():
+def main() -> None:
     """Run the transcript-to-Excel converter."""
     args = parse_args()
     input_path = Path(args.input)
