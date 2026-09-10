@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 
-"""Extract course records from a transcript evaluation PDF to Excel."""
+"""Extract course records from a UPRM transcript evaluation PDF to Excel."""
 
 import argparse
 import json
 import re
 import sys
 from pathlib import Path
+from statistics import median
 
 import pandas as pd
 import pdfplumber
@@ -15,8 +16,9 @@ DEFAULT_PDF = "Transcript 02.pdf"
 DEFAULT_OUT = "Transcript 02.xlsx"
 DEFAULT_CATALOG = Path(__file__).with_name("course_catalog_uprm.json")
 
-# Geometry derived from this transcript format.
-HALVES = {
+# Fallback geometry derived from Transcript 02. Normally the parser detects
+# column positions dynamically from the repeated table headers in each PDF.
+DEFAULT_HALVES = {
     "L": {
         "xmin": 45,
         "xmax": 300,
@@ -177,14 +179,6 @@ def infer_output_path(input_path):
     return Path(f"{input_path}.xlsx")
 
 
-def column_for_x(side, x):
-    """Return the logical column containing x on the given page side."""
-    for name, (xmin, xmax) in HALVES[side]["cols"].items():
-        if xmin <= x < xmax:
-            return name
-    return None
-
-
 def join_words(words):
     """Join words while preserving rough line structure."""
     if not words:
@@ -212,13 +206,116 @@ def join_words(words):
     return "\n".join(lines)
 
 
-def detect_course_anchors(words, side):
+def header_field(text):
+    """Return the logical table field represented by a header word."""
+    normalized = text.strip().upper()
+    mapping = {
+        "COURSE": "course",
+        "PRE-REQ": "prereq",
+        "CO-REQ": "prereq",
+        "CRS": "crs",
+        "GRADE": "grade",
+        "HP": "hp",
+        "SESSION": "session",
+    }
+    return mapping.get(normalized)
+
+
+def column_ranges_from_centers(centers):
+    """Convert ordered column centers to non-overlapping x ranges."""
+    fields = ["course", "prereq", "crs", "grade", "hp", "session"]
+    values = [centers[field] for field in fields]
+
+    if any(right <= left for left, right in zip(values, values[1:])):
+        raise ValueError(f"Header centers are not strictly increasing: {centers}")
+
+    boundaries = [(left + right) / 2 for left, right in zip(values, values[1:])]
+
+    # Extrapolate the two outside edges by half of the adjacent center spacing.
+    left_edge = values[0] - (values[1] - values[0]) / 2
+    right_edge = values[-1] + (values[-1] - values[-2]) / 2
+    edges = [left_edge, *boundaries, right_edge]
+
+    return {
+        field: (edges[index], edges[index + 1]) for index, field in enumerate(fields)
+    }
+
+
+def detect_column_geometry(page_word_sets):
+    """Infer transcript column geometry from repeated table header words.
+
+    ``page_word_sets`` contains ``(page_width, words)`` pairs. Header positions
+    are combined across the document, which is useful for PDFs produced with
+    spreadsheet-style "fit to one page wide" scaling: the absolute x values may
+    differ from one transcript to another, but are normally constant throughout
+    a single document.
+    """
+    fields = ["course", "prereq", "crs", "grade", "hp", "session"]
+    samples = {side: {field: [] for field in fields} for side in ("L", "R")}
+
+    for page_width, words in page_word_sets:
+        midpoint = page_width / 2
+        for word in words:
+            field = header_field(word["text"])
+            if field is None:
+                continue
+
+            center = (word["x0"] + word["x1"]) / 2
+            side = "L" if center < midpoint else "R"
+            samples[side][field].append(center)
+
+    geometry = {}
+    for side in ("L", "R"):
+        missing = [field for field in fields if not samples[side][field]]
+        if missing:
+            print(
+                "WARNING: Could not infer all column positions for "
+                f"the {side} side; missing {', '.join(missing)}. "
+                "Using fallback Transcript 02 geometry for that side.",
+                file=sys.stderr,
+            )
+            geometry[side] = DEFAULT_HALVES[side]
+            continue
+
+        centers = {field: median(samples[side][field]) for field in fields}
+
+        try:
+            cols = column_ranges_from_centers(centers)
+        except ValueError as error:
+            print(
+                f"WARNING: {error}. Using fallback Transcript 02 geometry "
+                f"for the {side} side.",
+                file=sys.stderr,
+            )
+            geometry[side] = DEFAULT_HALVES[side]
+            continue
+
+        geometry[side] = {
+            "xmin": cols["course"][0],
+            "xmax": cols["session"][1],
+            "cols": cols,
+        }
+
+    return geometry
+
+
+def print_column_geometry(geometry):
+    """Print detected x ranges for transparency and troubleshooting."""
+    for side in ("L", "R"):
+        ranges = ", ".join(
+            f"{field}={xmin:.1f}:{xmax:.1f}"
+            for field, (xmin, xmax) in geometry[side]["cols"].items()
+        )
+        print(f"Detected {side} column geometry: {ranges}")
+
+
+def detect_course_anchors(words, side, geometry):
     """
     Find course codes from words in the course column.
 
     Handles either ICOM5047 or a split code such as ICOM 5318.
     """
-    xmin, xmax = HALVES[side]["cols"]["course"]
+    xmin, xmax = geometry[side]["cols"]["course"]
 
     course_words = [word for word in words if xmin <= word["x0"] < xmax]
     course_words.sort(key=lambda word: (word["top"], word["x0"]))
@@ -285,9 +382,9 @@ def year_for_y(y, sections, initial_year=None):
     return current
 
 
-def parse_side(words, side, page_no, sections, initial_year=None):
+def parse_side(words, side, page_no, sections, geometry, initial_year=None):
     """Parse course records from one side of one PDF page."""
-    anchors = detect_course_anchors(words, side)
+    anchors = detect_course_anchors(words, side, geometry)
     records = []
 
     for i, anchor in enumerate(anchors):
@@ -331,7 +428,7 @@ def parse_side(words, side, page_no, sections, initial_year=None):
             "Side": side,
         }
 
-        for field, (xmin, xmax) in HALVES[side]["cols"].items():
+        for field, (xmin, xmax) in geometry[side]["cols"].items():
             if field == "course":
                 continue
 
@@ -398,13 +495,21 @@ def extract_records(input_path):
     current_year = None
 
     with pdfplumber.open(input_path) as pdf:
+        page_data = []
         for page_no, page in enumerate(pdf.pages, 1):
             words = page.extract_words(
                 x_tolerance=1,
                 y_tolerance=2,
                 keep_blank_chars=False,
             )
+            page_data.append((page_no, page.width, words))
 
+        geometry = detect_column_geometry(
+            [(page_width, words) for _, page_width, words in page_data]
+        )
+        print_column_geometry(geometry)
+
+        for page_no, _, words in page_data:
             sections = year_sections(words)
 
             for side in ("L", "R"):
@@ -413,6 +518,7 @@ def extract_records(input_path):
                     side=side,
                     page_no=page_no,
                     sections=sections,
+                    geometry=geometry,
                     initial_year=current_year,
                 )
                 all_records.extend(records)
@@ -486,6 +592,8 @@ def main():
     dataframe = build_dataframe(records, catalog)
     write_excel(dataframe, output_path)
 
+    print(dataframe.to_string(index=False))
+    print()
     print(f"Wrote {len(dataframe)} records to {output_path}")
 
 
