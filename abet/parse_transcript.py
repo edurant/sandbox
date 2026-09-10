@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 from statistics import median
 
@@ -206,6 +207,11 @@ def join_words(words):
     return "\n".join(lines)
 
 
+def word_center_x(word):
+    """Return the horizontal center of a pdfplumber word."""
+    return (word["x0"] + word["x1"]) / 2
+
+
 def header_field(text):
     """Return the logical table field represented by a header word."""
     normalized = text.strip().upper()
@@ -260,7 +266,7 @@ def detect_column_geometry(page_word_sets):
             if field is None:
                 continue
 
-            center = (word["x0"] + word["x1"]) / 2
+            center = word_center_x(word)
             side = "L" if center < midpoint else "R"
             samples[side][field].append(center)
 
@@ -317,7 +323,11 @@ def detect_course_anchors(words, side, geometry):
     """
     xmin, xmax = geometry[side]["cols"]["course"]
 
-    course_words = [word for word in words if xmin <= word["x0"] < xmax]
+    # Use each word's center, not its left edge, when assigning it to a
+    # column. Wide prerequisite text can begin to the left of its own column
+    # boundary; using x0 can therefore contaminate the Course column and make
+    # otherwise valid course-code lines fail COURSE_RE.
+    course_words = [word for word in words if xmin <= word_center_x(word) < xmax]
     course_words.sort(key=lambda word: (word["top"], word["x0"]))
 
     # Group words on approximately the same text line.
@@ -449,7 +459,8 @@ def parse_side(words, side, page_no, sections, geometry, initial_year=None):
             field_words = [
                 word
                 for word in words
-                if xmin <= word["x0"] < xmax and top_bound <= word["top"] < bottom_bound
+                if xmin <= word_center_x(word) < xmax
+                and top_bound <= word["top"] < bottom_bound
             ]
 
             text = join_words(field_words)
@@ -468,6 +479,42 @@ def parse_side(words, side, page_no, sections, geometry, initial_year=None):
         records.append(record)
 
     return records
+
+
+def approximate_session_start(session):
+    """Return an approximate term start date derived from a Session string.
+
+    UPRM identifies regular terms by the academic year in which the academic
+    year begins. Thus ``1st 19`` maps to August 2019, while ``2nd 19`` maps to
+    January 2020. Summer terms use the calendar year directly. Unrecognized
+    values map to 1900-01-01 so they sort first and are conspicuous.
+    """
+    fallback = datetime(1900, 1, 1)
+
+    if not isinstance(session, str):
+        return fallback
+
+    text = session.strip()
+    year_match = re.search(r"(?<!\d)(\d{2})(?!\d)", text)
+    if year_match is None:
+        return fallback
+
+    short_year = int(year_match.group(1))
+
+    # Check Summer first so values such as ``2nd 23 Summer`` are treated as
+    # summer 2023 rather than as the second regular semester.
+    if re.search(r"\bsummer\b", text, flags=re.IGNORECASE):
+        return datetime(2000 + short_year, 5, 1)
+
+    # The PDFs also contain Spanish ordinal abbreviations (1er, 2do), so
+    # accept those as equivalents of 1st and 2nd.
+    if re.search(r"\b1(?:st|er|ro)\b", text, flags=re.IGNORECASE):
+        return datetime(2000 + short_year, 8, 1)
+
+    if re.search(r"\b2(?:nd|do)\b", text, flags=re.IGNORECASE):
+        return datetime(2001 + short_year, 1, 1)
+
+    return fallback
 
 
 def numeric_if_possible(value):
@@ -541,6 +588,12 @@ def build_dataframe(records, catalog):
     dataframe["Credits"] = dataframe["Credits"].map(numeric_if_possible)
     dataframe["HP"] = dataframe["HP"].map(numeric_if_possible)
 
+    dataframe.insert(
+        dataframe.columns.get_loc("Session") + 1,
+        "Approx. Term Start",
+        dataframe["Session"].map(approximate_session_start),
+    )
+
     prefix_rules = catalog["prefixes"]
     title_rules = catalog["titles"]
     dataframe.insert(
@@ -570,6 +623,10 @@ def write_excel(dataframe, output_path):
         dataframe.to_excel(writer, index=False)
         worksheet = writer.sheets["Sheet1"]
         worksheet.freeze_panes = "A2"
+
+        term_start_col = dataframe.columns.get_loc("Approx. Term Start") + 1
+        for row in range(2, len(dataframe) + 2):
+            worksheet.cell(row=row, column=term_start_col).number_format = "m/d/yyyy"
 
 
 def main():
