@@ -158,6 +158,7 @@ def course_prefix(course: str) -> str:
 
 def classify_abet_category(course: str, prefix_rules: PrefixRules) -> str:
     """Return E, M, or O for a course, warning when no prefix rule exists."""
+    # TODO: Implement exceptions. ICOM4075 and ININ4010 are M, not E as implied by prefix.
     course = normalize_course_code(course)
     prefix = course_prefix(course)
     rule = prefix_rules.get(prefix)
