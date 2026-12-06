@@ -23,6 +23,7 @@ Restart PowerShell or reload the profile to activate the configuration:
 ## Available utilities
 
 - `Show-Html`: Display HTML documents as formatted Markdown in the terminal. See the [Pandoc utility documentation](../pandoc/README.md).
+- `Show-VCard`: Browse contacts in a ZIP archive or VCF file. See the [vCard utility documentation](../vcard/README.md).
 
 ## Configuration principles
 

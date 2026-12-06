@@ -1,0 +1,25 @@
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//Synthetic Test Suite//EN
+N:Smolik;Zoë;María;Dr.;III
+FN:Zoë Smolik [lab]
+ORG:Example Research;Signal Team
+TITLE:Test engineer
+item1.TEL;TYPE=CELL,PREF:+1-202-555-0101
+ITEM1.X-ABLabel:Field desk
+item2.TEL;TYPE=HOME:+1-202-555-0102
+item2.X-ABLabel:_$!<Home>!$_
+EMAIL;TYPE=WORK:zoe@example.invalid
+EMAIL;TYPE=HOME;PREF=1:alternate@example.invalid
+item3.ADR;TYPE=WORK:;;10 Example Avenue\nSuite 5;Example City;WI;00000;United States
+item3.X-ABLabel:Studio
+item3.X-ABADR:us
+BDAY:1990-01-02
+URL:https://example.invalid/studio
+NOTE:First line\nSecond line with a folded
+  continuation and an escaped comma\, plus [markup].
+PHOTO;ENCODING=b;TYPE=PNG:iVBORw0K
+ Ggo=
+X-IMAGETYPE:PHOTO
+X-TEST-FIELD:Fixture metadata
+END:VCARD
