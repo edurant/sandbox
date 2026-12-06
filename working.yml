@@ -16,6 +16,7 @@ dependencies:
   - pydocstyle
   - pylint
   - pyperclip
+  - pytest
   - python=3.14
   - requests
   - scipy
